@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Infinite Minesweeper</title>
+    <style>
+        body, html { margin: 0; padding: 0; overflow: hidden; background: #000; width: 100vw; height: 100vh; }
+        canvas { display: block; touch-action: none; }
+        
+        .panel {
+            position: absolute; top: 10px; left: 10px; 
+            color: white; background: rgba(0,0,0,0.85); 
+            padding: 12px; font-family: sans-serif; border: 1px solid #444;
+            border-radius: 6px; z-index: 10; pointer-events: none;
+        }
+
+        .controls {
+            position: absolute; bottom: 20px; right: 20px;
+            display: flex; gap: 8px; z-index: 20;
+        }
+
+        .minimap {
+            position: absolute; right: 10px; top: 10px;
+            border: 1px solid #444; background: #000; z-index: 15;
+            width: 160px; height: 160px; image-rendering: pixelated;
+        }
+
+        input, button {
+            padding: 10px; border-radius: 4px; border: 1px solid #555;
+            background: #222; color: white; font-family: sans-serif;
+            pointer-events: auto;
+        }
+
+        button { cursor: pointer; font-weight: bold; background: #3c3c3c; transition: 0.2s; }
+        button:hover { background: #555; border-color: #999; }
+        input:focus { outline: 2px solid #0078d4; background: #282828; }
+    </style>
+</head>
+<body>
+    <div class="panel">
+        <b style="font-size: 1.1em;">Infinite Minesweeper</b><br>
+        <span id="st">Drag to Move | Left Click: Reveal | Right Click: Flag</span><br>
+        <div style="margin-top: 8px; font-size: 0.85em; color: #888;">
+            Active Seed: <span id="currentSeedDisplay" style="color: #0fb; font-family: monospace;"></span>
+        </div>
+        <div style="margin-top: 6px; font-size: 0.95em; color: #ddd;">
+            Score: <span id="score" style="color:#0f0; font-family: monospace;">0</span>
+        </div>
+        <div style="margin-top:8px; font-size:0.85em; color:#ccc;">
+            <label style="font-weight:normal;">Scan seeds:</label>
+            <input id="scanStart" type="number" value="0" style="width:72px; margin-left:6px;"> to
+            <input id="scanCount" type="number" value="1000" style="width:84px; margin-left:6px;">
+            <button id="findSeedBtn">Find Best Seed for (0,0)</button>
+            <div id="findStatus" style="margin-top:6px; color:#9c9; font-size:0.85em;"></div>
+        </div>
+    </div>
+
+    <div class="controls">
+        <input type="text" id="seedInput" placeholder="New seed..." maxlength="16">
+        <button id="applyBtn">Apply</button>
+        <button id="homeBtn">Home (0,0)</button>
+    </div>
+
+    <canvas id="minimap" class="minimap" width="160" height="160"></canvas>
+
+    <canvas id="gameCanvas"></canvas>
+
+<script>
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    const st = document.getElementById('st');
+    const seedInput = document.getElementById('seedInput');
+    const applyBtn = document.getElementById('applyBtn');
+    const homeBtn = document.getElementById('homeBtn');
+    const seedDisplay = document.getElementById('currentSeedDisplay');
+    const scoreDisplay = document.getElementById('score');
+    const minimap = document.getElementById('minimap');
+    const mctx = minimap ? minimap.getContext('2d') : null;
+
+    let tileSize = 42;
+    let camX = 0, camY = 0;
+    let revealed = {}, flagged = {};
+    let seedValue = 0;
+    let score = 0;
+    let isDead = false;
+    let deathTime = 0;
+    const MINI_SIZE_PX = 160; // minimap pixel size (matches canvas attributes)
+    const MINI_TILE_PX = 4; // pixels per tile on minimap
+
+    let isDragging = false;
+    let lastX = 0, lastY = 0;
+    let moveDist = 0;
+
+    function resize() {
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+    }
+
+    function setSeed(newSeed) {
+        let str = String(newSeed);
+        // If the input is a number (or numeric string), use it directly as the seed
+        if (typeof newSeed === 'number' || /^-?\d+$/.test(str)) {
+            seedValue = Math.abs(Number(newSeed));
+        } else {
+            // Otherwise, hash the string to produce a seed
+            let hash = 0;
+            for (let i = 0; i < str.length; i++) {
+                hash = ((hash << 5) - hash) + str.charCodeAt(i);
+                hash |= 0;
+            }
+            seedValue = Math.abs(hash);
+        }
+        seedDisplay.innerText = str;
+        resetGame();
+    }
+
+    function resetGame() {
+        revealed = {}; flagged = {}; isDead = false;
+        st.innerText = "Drag to Move | Left Click: Reveal | Right Click: Flag";
+        st.style.color = "white";
+        score = 0;
+        if (scoreDisplay) scoreDisplay.innerText = score;
+        if (mctx) {
+            mctx.clearRect(0,0,minimap.width,minimap.height);
+        }
+    }
+
+    function getMine(x, y) {
+        const v = Math.sin((x + seedValue) * 12.9898 + (y + seedValue) * 78.233) * 43758.5453;
+        return (v - Math.floor(v)) < 0.17;
+    }
+
+    function getNeighbors(tx, ty) {
+        let count = 0;
+        for (let i = -1; i <= 1; i++) {
+            for (let j = -1; j <= 1; j++) {
+                if (i === 0 && j === 0) continue;
+                if (getMine(tx + i, ty + j)) count++;
+            }
+        }
+        return count;
+    }
+
+    function revealMinesOnScreen() {
+        const sX = Math.floor(camX / tileSize), sY = Math.floor(camY / tileSize);
+        const eX = sX + Math.ceil(canvas.width / tileSize) + 1;
+        const eY = sY + Math.ceil(canvas.height / tileSize) + 1;
+        for (let x = sX; x < eX; x++) {
+            for (let y = sY; y < eY; y++) {
+                if (getMine(x, y)) revealed[x + "," + y] = true;
+            }
+        }
+    }
+
+    function flood(sx, sy) {
+        let stack = [[sx, sy]];
+        let limit = 0;
+        while (stack.length > 0 && limit < 1500) {
+            let [tx, ty] = stack.pop();
+            let k = tx + "," + ty;
+            if (revealed[k] || getMine(tx, ty)) continue;
+            revealed[k] = true;
+            score++;
+            if (scoreDisplay) scoreDisplay.innerText = score;
+            delete flagged[k];
+            limit++;
+            if (getNeighbors(tx, ty) === 0) {
+                for (let i = -1; i <= 1; i++) {
+                    for (let j = -1; j <= 1; j++) stack.push([tx + i, ty + j]);
+                }
+            }
+        }
+    }
+
+    function draw() {
+        ctx.fillStyle = '#111';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        const sX = Math.floor(camX / tileSize), sY = Math.floor(camY / tileSize);
+        const eX = sX + Math.ceil(canvas.width / tileSize) + 1;
+        const eY = sY + Math.ceil(canvas.height / tileSize) + 1;
+
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.font = 'bold 15px sans-serif';
+
+        for (let x = sX; x < eX; x++) {
+            for (let y = sY; y < eY; y++) {
+                const px = x * tileSize - camX;
+                const py = y * tileSize - camY;
+                const k = x + "," + y;
+
+                ctx.strokeStyle = '#252525';
+                ctx.strokeRect(px, py, tileSize, tileSize);
+
+                if (revealed[k]) {
+                    if (getMine(x, y)) {
+                        ctx.fillStyle = '#ee3333';
+                        ctx.fillRect(px + 1, py + 1, tileSize - 2, tileSize - 2);
+                        ctx.fillStyle = 'white';
+                        ctx.fillText('💣', px + tileSize/2, py + tileSize/2);
+                    } else {
+                        ctx.fillStyle = '#bbb';
+                        ctx.fillRect(px + 1, py + 1, tileSize - 2, tileSize - 2);
+                        const n = getNeighbors(x, y);
+                        if (n > 0) {
+                            const colors = ["", "#1e5bb5", "#2e7d32", "#c62828", "#6a1b9a", "#ef6c00", "#00838f", "#111"];
+                            ctx.fillStyle = colors[n] || "#333";
+                            ctx.fillText(n, px + tileSize/2, py + tileSize/2);
+                        }
+                    }
+                } else {
+                    ctx.fillStyle = '#333';
+                    ctx.fillRect(px + 1, py + 1, tileSize - 2, tileSize - 2);
+                    if (flagged[k]) {
+                        ctx.fillStyle = '#fb0';
+                        ctx.fillText('🚩', px + tileSize/2, py + tileSize/2);
+                    }
+                }
+            }
+        }
+        requestAnimationFrame(draw);
+        drawMinimap();
+    }
+
+    function drawMinimap() {
+        if (!mctx) return;
+        const mW = minimap.width, mH = minimap.height;
+        const tpx = MINI_TILE_PX;
+        const tilesX = Math.floor(mW / tpx), tilesY = Math.floor(mH / tpx);
+
+        const centerTx = Math.floor((camX + canvas.width/2) / tileSize);
+        const centerTy = Math.floor((camY + canvas.height/2) / tileSize);
+        const startX = centerTx - Math.floor(tilesX/2);
+        const startY = centerTy - Math.floor(tilesY/2);
+
+        mctx.fillStyle = '#000';
+        mctx.fillRect(0,0,mW,mH);
+
+        for (let mx = 0; mx < tilesX; mx++) {
+            for (let my = 0; my < tilesY; my++) {
+                const tx = startX + mx;
+                const ty = startY + my;
+                const k = tx + ',' + ty;
+
+                let col = '#222'; // unknown
+                if (flagged[k]) col = '#fb0';
+                else if (revealed[k]) {
+                    if (getMine(tx, ty)) col = '#ee3333';
+                    else col = '#bbb';
+                }
+
+                mctx.fillStyle = col;
+                mctx.fillRect(mx * tpx, my * tpx, tpx, tpx);
+            }
+        }
+
+        // viewport rectangle
+        const viewTilesX = Math.ceil(canvas.width / tileSize);
+        const viewTilesY = Math.ceil(canvas.height / tileSize);
+        const vpW = viewTilesX * tpx;
+        const vpH = viewTilesY * tpx;
+        const vpOffsetX = Math.floor((tilesX - viewTilesX)/2) * tpx;
+        const vpOffsetY = Math.floor((tilesY - viewTilesY)/2) * tpx;
+
+        mctx.strokeStyle = 'rgba(255,255,255,0.9)';
+        mctx.lineWidth = 1;
+        mctx.strokeRect(vpOffsetX + 0.5, vpOffsetY + 0.5, vpW-1, vpH-1);
+    }
+
+    if (minimap) {
+        minimap.addEventListener('click', (e) => {
+            const rect = minimap.getBoundingClientRect();
+            const mx = e.clientX - rect.left;
+            const my = e.clientY - rect.top;
+            const tpx = MINI_TILE_PX;
+            const tilesX = Math.floor(minimap.width / tpx), tilesY = Math.floor(minimap.height / tpx);
+            const centerTx = Math.floor((camX + canvas.width/2) / tileSize);
+            const centerTy = Math.floor((camY + canvas.height/2) / tileSize);
+            const startX = centerTx - Math.floor(tilesX/2);
+            const startY = centerTy - Math.floor(tilesY/2);
+
+            const clickedTx = startX + Math.floor(mx / tpx);
+            const clickedTy = startY + Math.floor(my / tpx);
+            camX = clickedTx * tileSize - canvas.width/2 + tileSize/2;
+            camY = clickedTy * tileSize - canvas.height/2 + tileSize/2;
+        });
+    }
+
+    // --- Seed finder (simulates click at 0,0 for many seeds) ---
+    const findBtn = document.getElementById('findSeedBtn');
+    const scanStartInput = document.getElementById('scanStart');
+    const scanCountInput = document.getElementById('scanCount');
+    const findStatus = document.getElementById('findStatus');
+
+    function isMineWithSeed(x, y, seed) {
+        const v = Math.sin((x + seed) * 12.9898 + (y + seed) * 78.233) * 43758.5453;
+        return (v - Math.floor(v)) < 0.17;
+    }
+
+    function getNeighborsWithSeed(tx, ty, seed) {
+        let count = 0;
+        for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
+            if (i === 0 && j === 0) continue;
+            if (isMineWithSeed(tx + i, ty + j, seed)) count++;
+        }
+        return count;
+    }
+
+    function simulateFloodCount(sx, sy, seed, limit=1500) {
+        if (isMineWithSeed(sx, sy, seed)) return 0;
+        const key = (x,y)=> x+","+y;
+        const stack = [[sx,sy]];
+        const seen = new Set();
+        let count = 0;
+        while (stack.length > 0 && count < limit) {
+            const [tx,ty] = stack.pop();
+            const k = key(tx,ty);
+            if (seen.has(k)) continue;
+            if (isMineWithSeed(tx,ty,seed)) continue;
+            seen.add(k);
+            count++;
+            if (getNeighborsWithSeed(tx,ty,seed) === 0) {
+                for (let i=-1;i<=1;i++) for (let j=-1;j<=1;j++) stack.push([tx+i,ty+j]);
+            }
+        }
+        return count;
+    }
+
+    function findBestSeedAsync(start, count) {
+        let best = {score:-1, seed:start};
+        const batch = 1000;
+        let processed = 0;
+        const total = count;
+
+        return new Promise((resolve) => {
+            function step() {
+                const end = Math.min(processed + batch, total);
+                for (let i = processed; i < end; i++) {
+                    const s = start + i;
+                    const sc = simulateFloodCount(0,0,s);
+                    if (sc > best.score) best = {score: sc, seed: s};
+                }
+                processed = end;
+                findStatus.innerText = `Scanned ${processed}/${total} — best seed=${best.seed} score=${best.score}`;
+                if (processed < total) setTimeout(step, 0);
+                else resolve(best);
+            }
+            step();
+        });
+    }
+
+    if (findBtn) {
+        findBtn.addEventListener('click', async () => {
+            const start = parseInt(scanStartInput.value) || 0;
+            const count = Math.max(1, parseInt(scanCountInput.value) || 1000);
+            findStatus.innerText = 'Starting scan...';
+            findBtn.disabled = true;
+            const best = await findBestSeedAsync(start, count);
+            findStatus.innerText = `Best seed=${best.seed} score=${best.score} (within ${count} seeds starting ${start})`;
+            scanStartInput.value = best.seed;
+            seedInput.value = best.seed;
+            setSeed(best.seed);
+            findBtn.disabled = false;
+        });
+    }
+
+    window.addEventListener('mousedown', (e) => {
+        if (e.target.closest('.controls')) return;
+        isDragging = true; lastX = e.clientX; lastY = e.clientY; moveDist = 0;
+        if (e.button === 2 && !isDead) {
+            const tx = Math.floor((e.clientX + camX) / tileSize), ty = Math.floor((e.clientY + camY) / tileSize);
+            const k = tx + "," + ty;
+            if (!revealed[k]) flagged[k] = !flagged[k];
+        }
+    });
+
+    window.addEventListener('mousemove', (e) => {
+        if (isDragging) {
+            const dx = e.clientX - lastX, dy = e.clientY - lastY;
+            camX -= dx; camY -= dy;
+            lastX = e.clientX; lastY = e.clientY;
+            moveDist += Math.abs(dx) + Math.abs(dy);
+        }
+    });
+
+    window.addEventListener('mouseup', (e) => {
+        if (e.target.closest('.controls')) { isDragging = false; return; }
+        if (e.button !== 0) { isDragging = false; return; }
+
+        const tx = Math.floor((e.clientX + camX) / tileSize), ty = Math.floor((e.clientY + camY) / tileSize);
+        const k = tx + "," + ty;
+
+        if (isDead) {
+            if (Date.now() - deathTime > 1000) {
+                resetGame();
+                while(getMine(tx, ty) || getNeighbors(tx, ty) > 0) { seedValue++; }
+                flood(tx, ty);
+            }
+        } else if (moveDist < 8) {
+            if (!flagged[k] && !revealed[k]) {
+                if (getMine(tx, ty)) {
+                    isDead = true; deathTime = Date.now();
+                    revealMinesOnScreen();
+                    st.innerHTML = "<b>BOOM!</b> Wait 1s, then click to restart.";
+                    st.style.color = "#f55";
+                } else flood(tx, ty);
+            }
+        }
+        isDragging = false;
+    });
+
+    window.addEventListener('wheel', (e) => {
+        if (isDead) return;
+        camX += e.deltaX; camY += e.deltaY;
+        e.preventDefault();
+    }, { passive: false });
+
+    homeBtn.onclick = () => { camX = 0; camY = 0; };
+    applyBtn.onclick = () => { if(seedInput.value) setSeed(seedInput.value); };
+    seedInput.onkeydown = (e) => { if (e.key === 'Enter') applyBtn.onclick(); };
+
+    window.oncontextmenu = (e) => e.preventDefault();
+    window.onresize = resize;
+
+    resize();
+    setSeed(Math.floor(Math.random() * 999999));
+    draw();
+</script>
+</body>
+</html>
